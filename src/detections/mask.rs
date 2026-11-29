@@ -42,23 +42,22 @@ impl Mask {
     }
 
     pub fn get_real_size_from_homography(&self, h: &Mat) -> anyhow::Result<(f32, f32)> {
-        let corners_opt = self.get_reference_corners_mat()?;
-        let corners = match corners_opt {
-            Some(c) => c,
-            None => return Ok((0.0, 0.0)),
+        let contour = match self.get_global_contour_points()? {
+            Some(c) if c.len() >= 3 => c,
+            _ => return Ok((0.0, 0.0)),
         };
 
-        let transformed_corners = Self::perspective_transform_mat(&corners, h)?;
-        let points_cv: opencv::core::Vector<opencv::core::Point2f> = transformed_corners
+        // tout le contour -> repère réel (cm), puis rectangle minimal
+        let pts: Vec<(f32, f32)> = contour.iter().map(|p| (p.x as f32, p.y as f32)).collect();
+        let transformed = Self::perspective_transform_mat(&pts, h)?;
+        let points_cv: Vector<Point2f> = transformed
             .iter()
-            .map(|&(x, y)| opencv::core::Point2f::new(x, y))
+            .map(|&(x, y)| Point2f::new(x, y))
             .collect();
 
         let rect = imgproc::min_area_rect(&points_cv)?;
         let size = rect.size;
 
-        // Normalisation : width_cm = toujours le plus petit côté, height_cm = le plus grand,
-        // pour reproduire fidèlement min(w,h)/max(w,h) du Python (Detected.get_real_size_from_homography)
         let width_cm = size.width.min(size.height);
         let height_cm = size.width.max(size.height);
 
@@ -113,16 +112,16 @@ impl Mask {
             }
         }
 
-        // --- Fallback : minAreaRect -> toujours 4 coins ---
         let rect = imgproc::min_area_rect(&contour)?;
 
-        let mut box_points: Vector<Point2f> = Vector::new();
-        imgproc::box_points(rect, &mut box_points)?;
+        // box_points écrit une matrice 4 x 2 (CV_32F) : il faut un Mat, pas un Vector<Point2f>
+        let mut box_pts = Mat::default();
+        imgproc::box_points(rect, &mut box_pts)?;
 
-        let points: Vec<(f32, f32)> = box_points
-            .iter()
-            .map(|p| (p.x, p.y))
-            .collect();
+        let mut points: Vec<(f32, f32)> = Vec::with_capacity(4);
+        for r in 0..4 {
+            points.push((*box_pts.at_2d::<f32>(r, 0)?, *box_pts.at_2d::<f32>(r, 1)?));
+        }
 
         Ok(Some(points))
     }
