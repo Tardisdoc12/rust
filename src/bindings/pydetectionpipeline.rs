@@ -66,7 +66,7 @@ const REFERENCE_REAL_CM: f32 = 10.0;
 #[pyclass(name = "DetectionPipeline")]
 pub struct PyDetectionPipeline {
     config: Config,
-    processor_yolo: Mutex<Processor<TiledYOLO26>>,
+    processor_yolo: Mutex<Processor<YOLO26>>,
     identifier: Mutex<Identifier>,
     number_photos_candidates_for_vlm: usize,
     vlm: Mutex<Vlm>,
