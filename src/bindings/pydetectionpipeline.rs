@@ -219,7 +219,7 @@ impl PyDetectionPipeline {
         if has_ref{
             let idx: Vec<usize> = vec_detections.iter().enumerate()
                 .filter(|(_, d)| matches!(d.categorie, DetectionClass::Produit)).map(|(i, _)| i).collect();
-                    let boxes: Vec<_> = idx.iter().map(|&i| vec_detections[i].bbox.xyxyn()).collect();
+                    let boxes: Vec<_> = idx.iter().map(|&i| vec_detections[i].bbox.xyxy()).collect();
                     match self.sam2_processor.lock().unwrap().predict_boxes(&boxes) {
                         Ok(masks) => for (&i, m) in idx.iter().zip(masks) {
                             vec_detections[i].mask._mat_bin = m._mat_bin;
@@ -545,7 +545,7 @@ impl PyDetectionPipeline {
     }
 
     fn classify_reference(&self, detection: &mut Detection) -> anyhow::Result<Option<(Mat, f32)>> {
-        let mask = self.predict_mask(detection.bbox.xyxyn())?;
+        let mask = self.predict_mask(detection.bbox.xyxy())?;
         detection.mask._mat_bin = mask._mat_bin;
         compute_homography_from_reference(&detection.mask, REFERENCE_REAL_CM)
     }
