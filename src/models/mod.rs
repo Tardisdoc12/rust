@@ -8,3 +8,4 @@ pub mod embedders;
 pub mod identifier;
 pub mod florence;
 pub mod pallet;
+pub mod yolo26;

@@ -21,6 +21,7 @@ use crate::models::{
     vlm::{Vlm, OOB},
     identifier::{Decision, Gate, Identifier, Route},
     florence::Florence,
+    yolo26::Yolo26,
 };
 use crate::detections::{mask::Mask, detection_class::DetectionClass, detections::Detection};
 
@@ -89,13 +90,14 @@ impl PyDetectionPipeline {
             .unwrap_or_else(|_| EnvFilter::new("ort=warn"));
         let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
         let result: anyhow::Result<_> = thread::scope(|scope| {
-            let h_yolo = scope.spawn(|| Processor::new(TiledYOLO26::with_config(TiledConfig {
-                overlap: 0.3,
-                conf: 0.30,
-                scales: vec![1.0, 0.5],
-                merge: MergeConfig { class_groups: vec![vec![1, 2, 3, 4]], ..Default::default() },
-                ..Default::default()
-            }), &config.yolo_26_path, &config.device));
+            // let h_yolo = scope.spawn(|| Processor::new(TiledYOLO26::with_config(TiledConfig {
+            //     overlap: 0.3,
+            //     conf: 0.30,
+            //     scales: vec![1.0, 0.5],
+            //     merge: MergeConfig { class_groups: vec![vec![1, 2, 3, 4]], ..Default::default() },
+            //     ..Default::default()
+            // }), &config.yolo_26_path, &config.device));
+            let h_yolo = scope.spawn(|| Processor::new(Yolo26::new(), &config.yolo_26_path, &config.device));
             let h_sam2 = scope.spawn(|| -> anyhow::Result<Sam2Processor> {
                 let mut sam2 = Sam2Processor::new();
                 sam2.setup_model(&config.sam2_path_encoder, &config.sam2_path_decoder, &config.device)?;
