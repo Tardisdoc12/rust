@@ -179,6 +179,7 @@ impl Sam2Processor {
         for i in 0..n {
             // meilleur masque parmi num_masks, comme masks[np.argmax(scores)]
             let best = (0..nm).max_by(|&a, &b| iou[i * nm + a].partial_cmp(&iou[i * nm + b]).unwrap()).unwrap_or(0);
+            let start = (i * nm + best) * mh * mw;
             let m = &mdata[start..start + mh * mw];
             let (mn, mx) = m.iter().fold((f32::MAX, f32::MIN), |(a, b), &v| (a.min(v), b.max(v)));
             let pos = m.iter().filter(|&&v| v > 0.0).count();
@@ -186,7 +187,6 @@ impl Sam2Processor {
                 "[sam2] boîte {i} {:?} : masque {mh}x{mw}, min={mn:.3} max={mx:.3}, >0 = {:.1}%, iou={:.3}",
                 boxes[i], 100.0 * pos as f32 / (mh * mw) as f32, iou[i * nm + best],
             );
-            let start = (i * nm + best) * mh * mw;
             result.push(Self::mask_to_full(ow, oh, &mdata[start..start + mh * mw], mh, mw)?);
         }
         Ok(result)
