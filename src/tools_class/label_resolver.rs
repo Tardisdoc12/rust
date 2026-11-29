@@ -48,6 +48,15 @@ impl LabelResolver {
             return;
         }
 
+        if detection.label != "OOB" && detection.label != "OOD" {
+            let fam = self.ean_family.get(&detection.label);
+            eprintln!(
+                "[resolver] label={} h={:.1}cm w={:.1}cm famille={:?} tailles={:?}",
+                detection.label, detection.height_cm, detection.width_cm,
+                fam, fam.and_then(|f| self.family_sizes.get(f)),
+            );
+        }
+
         // Affinage par la taille seulement si on a une homographie
         if detection.height_cm > 0.0  && detection.label != "OOB" && detection.label != "OOD" {
             let height = detection.height_cm as f64;

@@ -183,8 +183,10 @@ impl PyDetectionPipeline {
         for (i, detection) in vec_detections.iter_mut().enumerate() {
             match detection.categorie {
                 DetectionClass::Reference => {
-                    if let Ok(Some((h, _))) = self.classify_reference(detection) {
-                        homography = Some(h);
+                    match self.classify_reference(detection) {
+                        Ok(Some((h, _))) => homography = Some(h),
+                        Ok(None) => eprintln!("[reference] homographie non trouvée"),
+                        Err(e) => eprintln!("[reference] {e:#}"),
                     }
                     has_ref = true;
                 }
@@ -214,8 +216,9 @@ impl PyDetectionPipeline {
                         Ok(masks) => for (&i, m) in idx.iter().zip(masks) {
                             vec_detections[i].mask._mat_bin = m._mat_bin;
                             if let Some(h) = homography.as_ref() {
-                                if let Ok((w, hh)) = vec_detections[i].get_real_size_from_homography(h) {
-                                    vec_detections[i].set_size(w, hh);
+                                match vec_detections[i].get_real_size_from_homography(h) {
+                                    Ok((w, hh)) => vec_detections[i].set_size(w, hh),
+                                    Err(e) => eprintln!("[taille] détection {i} : {e:#}"),
                                 }
                             }
                         },
