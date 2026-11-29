@@ -168,6 +168,15 @@ impl PyDetectionPipeline {
         let mut vec_detections = process_locked(&self.processor_yolo, &image_rust.mat)
             .map_err(to_py_err)?;
 
+        let has_ref = vec_detections.iter().any(|d| matches!(d.categorie, DetectionClass::Reference));
+        if has_ref {
+            self.sam2_processor
+                .lock()
+                .map_err(|_| PyRuntimeError::new_err("Mutex SAM2 empoisonné"))?
+                .set_image(&image_rust.mat)
+                .map_err(to_py_err)?;
+        }
+
         let mut homography: Option<Mat> = None;
         let mut objects: Vec<(usize, (f32, f32))> = Vec::new();
         let mut number_etiquette: i8 = 0;
@@ -208,7 +217,6 @@ impl PyDetectionPipeline {
             }
         }
         if has_ref{
-            let _ = self.sam2_processor.lock().unwrap().set_image(&image_rust.mat);
             let idx: Vec<usize> = vec_detections.iter().enumerate()
                 .filter(|(_, d)| matches!(d.categorie, DetectionClass::Produit)).map(|(i, _)| i).collect();
                     let boxes: Vec<_> = idx.iter().map(|&i| vec_detections[i].bbox.xyxyn()).collect();
