@@ -160,6 +160,7 @@ impl PyDetectionPipeline {
 
 #[pyo3(signature = (image, is_pallet=false))]
     fn process(&self, image: PyReadonlyArray3<'_, u8>, is_pallet: bool) -> PyResult<Vec<Detection>> {
+        eprintln!("[build] correctif xyxy actif");
         let mut image_rust = Mask::new();
         image_rust.setup_from_python(image)?;
        
