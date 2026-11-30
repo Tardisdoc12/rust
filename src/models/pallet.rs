@@ -1,23 +1,12 @@
 //--------------------------------------------------------------------------------------------------
 // Filename: pallet.rs
 // Author: Jean Anquetil
-// Date: Saturday 28/11/2026
+// Date: Monday 30/11/2026
 //--------------------------------------------------------------------------------------------------
-//! Palette = UN SEUL produit. On ne décide donc pas détection par détection : on pool les preuves de toutes les
-//! détections et on prend UNE décision pour la palette entière, appliquée à toutes.
-//!
-//! Pourquoi pas un vote sur les labels ? « 3 OOB + 1 A » arrive aussi bien quand le produit est INCONNU (A est une
-//! erreur, la bonne réponse est OOB) que quand il est connu mais filmé (A est juste, les OOB sont de mauvaises vues).
-//! Les labels ne distinguent pas les deux cas ; les similarités, si :
-//!   - produit inconnu  : toutes les détections ont une faible similarité avec n'importe quel EAN ;
-//!   - produit filmé    : les détections ont une similarité modérée avec le MÊME EAN.
-//!
-//! Pour chaque EAN e : S(e) = agrégat (moyenne ou médiane) sur les détections de leur meilleure similarité avec e.
-//!   S(e*) < reject_sim                          -> OOB pour toute la palette
-//!   S(e*) >= accept_sim ET écart avec le 2e >= margin -> e* pour toute la palette
-//!   sinon                                       -> ambigu : un seul appel VLM sur la meilleure détection (voir process)
-//! Seuils par défaut = None (aucun raccourci, comme `Gate`) : à calibrer sur des palettes annotées.
+
 use serde::Deserialize;
+
+//--------------------------------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -27,6 +16,8 @@ pub enum Agg {
     /// médiane : robuste à UNE détection aberrante (un faux A sur une palette inconnue)
     Median,
 }
+
+//--------------------------------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
@@ -141,6 +132,29 @@ pub fn fuse(probs: &std::collections::HashMap<String, f32>, cands: &[(String, f3
         return None;
     }
     fused.iter().max_by(|a, b| a.1.total_cmp(&b.1)).map(|(k, v)| (k.clone(), v / tot))
+}
+
+/// Coins (haut-gauche, haut-droit, bas-droit, bas-gauche), en pixels, du rectangle qui contient toutes les boîtes
+/// (x1, y1, x2, y2). None si aucune boîte valide.
+pub fn bbox_union_corners(boxes: &[(f32, f32, f32, f32)]) -> Option<[(f32, f32); 4]> {
+    let valid: Vec<_> = boxes.iter().filter(|b| b.2 > b.0 && b.3 > b.1).collect();
+    if valid.is_empty() { return None; }
+    let x1 = valid.iter().map(|b| b.0).fold(f32::INFINITY, f32::min);
+    let y1 = valid.iter().map(|b| b.1).fold(f32::INFINITY, f32::min);
+    let x2 = valid.iter().map(|b| b.2).fold(f32::NEG_INFINITY, f32::max);
+    let y2 = valid.iter().map(|b| b.3).fold(f32::NEG_INFINITY, f32::max);
+    Some([(x1, y1), (x2, y1), (x2, y2), (x1, y2)])
+}
+
+/// (hauteur, largeur) d'un quadrilatère donné par ses 4 coins dans l'ordre (le plus souvent après homographie) :
+/// moyenne des côtés opposés ; largeur = petit côté, hauteur = grand côté (convention de `get_real_size_from_homography`).
+pub fn box_size(c: &[(f32, f32)]) -> Option<(f32, f32)> {
+    if c.len() != 4 { return None; }
+    let d = |a: (f32, f32), b: (f32, f32)| ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt();
+    let side_a = 0.5 * (d(c[0], c[1]) + d(c[3], c[2]));
+    let side_b = 0.5 * (d(c[1], c[2]) + d(c[0], c[3]));
+    let (w, h) = (side_a.min(side_b), side_a.max(side_b));
+    if w > 0.0 && w.is_finite() && h.is_finite() { Some((h, w)) } else { None }
 }
 
 /// Indice (dans `bests`) de la détection la plus proche de l'EAN `code` : c'est elle qu'on montre au VLM.
@@ -272,6 +286,19 @@ mod tests {
     }
 
     #[test]
+    fn union_des_boites_et_taille() {
+        let boxes = [(100.0, 200.0, 400.0, 700.0), (420.0, 200.0, 720.0, 700.0), (100.0, 720.0, 400.0, 1220.0), (0.0, 0.0, 0.0, 0.0)];
+        let c = bbox_union_corners(&boxes).unwrap();
+        assert_eq!(c, [(100.0, 200.0), (720.0, 200.0), (720.0, 1220.0), (100.0, 1220.0)]);
+        // homographie jouet : 0.1 cm par pixel
+        let real: Vec<(f32, f32)> = c.iter().map(|p| (p.0 * 0.1, p.1 * 0.1)).collect();
+        let (h, w) = box_size(&real).unwrap();
+        assert!((h - 102.0).abs() < 1e-3 && (w - 62.0).abs() < 1e-3, "{h} {w}");
+        assert!(bbox_union_corners(&[(5.0, 5.0, 5.0, 9.0)]).is_none());
+        assert!(box_size(&real[..3]).is_none());
+    }
+
+    #[test]
     fn entrees_incoherentes() {
         assert!(decide(&[], &params()).is_none());
         assert!(decide(&[vec![0.5, 0.5], vec![0.5]], &params()).is_none());
@@ -285,7 +312,3 @@ mod tests {
         assert!(p.use_vlm && p.vlm_candidates == 4);
     }
 }
-
-//--------------------------------------------------------------------------------------------------
-// END OF FILE
-//--------------------------------------------------------------------------------------------------

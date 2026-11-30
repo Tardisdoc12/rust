@@ -160,7 +160,6 @@ impl PyDetectionPipeline {
 
 #[pyo3(signature = (image, is_pallet=false))]
     fn process(&self, image: PyReadonlyArray3<'_, u8>, is_pallet: bool) -> PyResult<Vec<Detection>> {
-        eprintln!("[build] correctif xyxy actif");
         let mut image_rust = Mask::new();
         image_rust.setup_from_python(image)?;
        
@@ -235,6 +234,20 @@ impl PyDetectionPipeline {
             }
         }
 
+        // Palette + référence : dimensions réelles de la palette ENTIÈRE (hauteur, largeur) en cm.
+        // Elles ne servent qu'à la fin, pour le suffixe du label (le resolver doit recevoir l'EAN seul).
+        let pallet_dims: Option<(f32, f32)> = if pallet_mode {
+            homography.as_ref().and_then(|h| match self.pallet_real_size(&vec_detections, h) {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("[palette] dimensions : {e:#}");
+                    None
+                }
+            })
+        } else {
+            None
+        };
+
         let mut assignments: Vec<(usize, f32)> = Vec::new();
         for (det_i, detection) in vec_detections.iter_mut().enumerate() {
             match detection.categorie {
@@ -291,6 +304,13 @@ impl PyDetectionPipeline {
         }
         if number_etiquette >= 2{
             set_all_position(&mut vec_detections);
+        }
+        // En dernier : le label devient "EAN (hh x ll)" (cm). Le resolver a déjà tourné sur l'EAN seul.
+        if let (Some(_), Some((hh, ll))) = (pallet_rep, pallet_dims) {
+            if let Some(d) = vec_detections.iter_mut().find(|d| matches!(d.categorie, DetectionClass::Produit)) {
+                d.label = format!("{} ({:.0}x{:.0})", d.label, hh, ll);
+                println!("[palette] dimensions : {hh:.0} x {ll:.0} cm -> {}", d.label);
+            }
         }
         Ok(vec_detections)
     }
@@ -482,6 +502,21 @@ impl PyDetectionPipeline {
         }
         self.resolver.resolve(d);                                          // une seule fois (pas une par détection)
         Some(rep)
+    }
+
+    /// Dimensions réelles (hauteur, largeur) en cm de la palette entière : rectangle qui contient les boîtes YOLO de
+    /// tous les produits, dont les 4 coins passent par l'homographie de la référence (largeur = petit côté, hauteur =
+    /// grand côté, comme `get_real_size_from_homography`). Ok(None) si aucune boîte valide.
+    /// Approximation : les produits hors du plan de la référence (plus proches de l'objectif) sont un peu surestimés.
+    fn pallet_real_size(&self, dets: &[Detection], h: &Mat) -> anyhow::Result<Option<(f32, f32)>> {
+        use crate::models::pallet::{bbox_union_corners, box_size};
+        let boxes: Vec<(f32, f32, f32, f32)> = dets.iter()
+            .filter(|d| matches!(d.categorie, DetectionClass::Produit))
+            .map(|d| d.bbox.xyxy())                       // pixels de l'image, comme pour SAM
+            .collect();
+        let Some(corners) = bbox_union_corners(&boxes) else { return Ok(None) };
+        let real = Mask::perspective_transform_mat(&corners, h)?;
+        Ok(box_size(&real))
     }
 
     /// On ne garde qu'UNE détection `Produit` (la représentante) ; les autres catégories sont conservées.
