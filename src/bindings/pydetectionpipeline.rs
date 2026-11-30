@@ -237,13 +237,28 @@ impl PyDetectionPipeline {
         // Palette + référence : dimensions réelles de la palette ENTIÈRE (hauteur, largeur) en cm.
         // Elles ne servent qu'à la fin, pour le suffixe du label (le resolver doit recevoir l'EAN seul).
         let pallet_dims: Option<(f32, f32)> = if pallet_mode {
-            homography.as_ref().and_then(|h| match self.pallet_real_size(&vec_detections, h) {
-                Ok(d) => d,
-                Err(e) => {
-                    eprintln!("[palette] dimensions : {e:#}");
+            match homography.as_ref() {
+                None => {
+                    // has_ref (version locale) = une détection « Reference » a été vue par YOLO
+                    if has_ref {
+                        println!("[palette] dimensions : référence détectée mais homographie non calculée (voir [reference] plus haut)");
+                    } else {
+                        println!("[palette] dimensions : aucune référence détectée par YOLO sur cette image");
+                    }
                     None
                 }
-            })
+                Some(h) => match self.pallet_real_size(&vec_detections, h) {
+                    Ok(Some(d)) => Some(d),
+                    Ok(None) => {
+                        println!("[palette] dimensions : aucune boîte produit valide");
+                        None
+                    }
+                    Err(e) => {
+                        eprintln!("[palette] dimensions : {e:#}");
+                        None
+                    }
+                },
+            }
         } else {
             None
         };
