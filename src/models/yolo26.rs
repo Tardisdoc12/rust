@@ -33,7 +33,7 @@ use crate::models::model_core::ModelPipeline;
 
 /// Taille d'entrée du modèle ONNX (l'export est à taille fixe : 640 comme TiledYOLO26,
 /// à remettre à 320 si ton modèle a été exporté en 320).
-const IMAGE_SIZE: i32 = 640;
+const IMAGE_SIZE: i32 = 1024;
 /// Couleur du letterbox (114 = standard Ultralytics).
 const FILL: f64 = 114.0;
 /// Seuil de confiance (même valeur par défaut que TiledConfig).
