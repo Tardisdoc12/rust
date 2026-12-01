@@ -60,6 +60,13 @@ fn nearest_object(objects: &[(usize, (f32, f32))], center: (f32, f32)) -> Option
         .map(|&(i, _)| i)
 }
 
+/// Comme `nearest_object`, mais seulement parmi les objets situés AU-DESSUS de l'étiquette (centre plus haut dans
+/// l'image : y relatif plus petit). Une étiquette de rayon se trouve sous son produit. None si rien au-dessus.
+fn nearest_object_above(objects: &[(usize, (f32, f32))], label_center: (f32, f32)) -> Option<usize> {
+    let above: Vec<(usize, (f32, f32))> = objects.iter().copied().filter(|o| o.1 .1 < label_center.1).collect();
+    nearest_object(&above, label_center)
+}
+
 const REFERENCE_REAL_CM: f32 = 10.0;
 
 //--------------------------------------------------------------------------------------------------
@@ -279,8 +286,9 @@ impl PyDetectionPipeline {
                     if let Err(e) = self.classify_etiquette(detection) {
                         eprintln!("[etiquette] {e:#}");
                     }
-                    if let Some(idx) = nearest_object(&objects, detection.bbox.center_rel()) {
-                        assignments.push((idx, detection.price));
+                    match nearest_object_above(&objects, detection.bbox.center_rel()) {
+                        Some(idx) => assignments.push((idx, detection.price)),
+                        None => eprintln!("[etiquette] prix {} : aucun produit au-dessus de l'étiquette, non attribué", detection.price),
                     }
                 }
                 DetectionClass::Publicity => {
