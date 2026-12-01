@@ -35,7 +35,7 @@ use crate::functions_::tiled_merge::MergeConfig;
 //--------------------------------------------------------------------------------------------------
 
 /// Taille de tuile = taille d'entrée du modèle ONNX (640 : l'export est à taille fixe).
-const IMAGE_SIZE: i32 = 640;
+const IMAGE_SIZE: i32 = 1024;
 /// Couleur du letterbox (114 = standard Ultralytics, identique à l'entraînement et à yolo_26.rs).
 const FILL: f64 = 114.0;
 
