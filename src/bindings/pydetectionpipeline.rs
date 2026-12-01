@@ -14,6 +14,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::processor::processor::Processor;
 use crate::models::model_core::ModelPipeline;
+use crate::models::pallet::Item;
 use crate::models::{
     tiled_yolo_26::{TiledYOLO26, TiledConfig},
     sam2::Sam2Processor,
@@ -181,12 +182,11 @@ impl PyDetectionPipeline {
         let mut objects: Vec<(usize, (f32, f32))> = Vec::new();
         let mut number_etiquette: i8 = 0;
         let mut has_ref : bool = false;
-        // Palette (UN SEUL produit) : avec au moins 2 produits, on ne les classe pas un par un. On pool leurs embeddings
-        // et on décide une seule fois pour toute la palette. Un seul produit : comportement normal.
+        // Palette (UN SEUL produit) : avec au moins 2 produits, on classe chaque détection, puis on vote (voir pallet.rs) :
+        // au moins un EAN non OOB -> la palette prend le plus fréquent (égalité : confiance puis similarité).
         let pallet_mode = is_pallet
             && vec_detections.iter().filter(|d| matches!(d.categorie, DetectionClass::Produit)).count() >= 2;
-        let mut pallet_owners: Vec<usize> = Vec::new();    // indice de la détection dans vec_detections
-        let mut pallet_bests: Vec<Vec<f32>> = Vec::new();  // sa meilleure similarité avec chaque EAN
+        let mut pallet_items: Vec<(usize, Item)> = Vec::new();   // (indice dans vec_detections, résultat de sa classification)
         let mut pallet_rep: Option<usize> = None;          // la seule détection « produit » gardée à la fin
 
         for (i, detection) in vec_detections.iter_mut().enumerate() {
@@ -268,11 +268,9 @@ impl PyDetectionPipeline {
             match detection.categorie {
                 DetectionClass::Produit => {
                     if pallet_mode {
-                        // palette : on garde seulement les similarités ; la décision vient après la boucle
-                        match self.embed_best(detection) {
-                            Ok(b) => { pallet_owners.push(det_i); pallet_bests.push(b); }
-                            Err(e) => eprintln!("[palette] embedding impossible : {e:#}"),
-                        }
+                        // palette : classification normale, mais sans resolver (une seule fois, sur la représentante)
+                        let sim = self.classify_raw(detection);
+                        pallet_items.push((det_i, Item { label: detection.label.clone(), conf: detection.score, sim }));
                     } else {
                         self.classify_produit_or_oob(detection);
                     }
@@ -301,14 +299,7 @@ impl PyDetectionPipeline {
         }
 
         if pallet_mode {
-            if pallet_bests.is_empty() {
-                // aucun embedding exploitable : on retombe sur la classification détection par détection
-                for d in vec_detections.iter_mut().filter(|d| matches!(d.categorie, DetectionClass::Produit)) {
-                    self.classify_produit_or_oob(d);
-                }
-            } else {
-                pallet_rep = self.resolve_pallet(&mut vec_detections, &pallet_owners, &pallet_bests);
-            }
+            pallet_rep = Some(self.resolve_pallet(&mut vec_detections, &pallet_items));
         }
 
         for (idx, price) in assignments {
@@ -340,21 +331,25 @@ impl PyDetectionPipeline {
             .predict_box(bbox)
     }
 
-    fn classify_produit(&self, detection: &mut Detection) ->  Result<(), Box<dyn std::error::Error>> {
+    /// Renvoie la similarité embedding du meilleur candidat.
+    fn classify_produit(&self, detection: &mut Detection) ->  Result<f32, Box<dyn std::error::Error>> {
         let gate = Gate { 
             accept_sim: self.config.accept_sim,
             accept_margin: self.config.accept_margin,
             reject_sim: self.config.reject_sim,
             cand_margin: self.config.cand_margin
         };
-        match self.identifier.lock().unwrap().route(&detection.mask.mat, &gate, self.number_photos_candidates_for_vlm)? {
+        let route = self.identifier.lock().unwrap().route(&detection.mask.mat, &gate, self.number_photos_candidates_for_vlm)?;
+        match route {
             Route::Accept { ean, name: _, sim, .. } => {
                 detection.label = ean.clone();
                 detection.score = sim;
+                Ok(sim)
             },
             Route::Reject { sim } => {
                 detection.label = "OOB".to_string();
                 detection.score = 1.0 - sim;
+                Ok(sim)
             },
             Route::Ask { cands, sims, sim, margin } => {
                 let r = self.vlm.lock().unwrap().process_product(&detection.mask.mat, &cands)?;
@@ -375,7 +370,7 @@ impl PyDetectionPipeline {
                             println!("VLM : aucun des candidats (OOB {:.2})", r.conf);
                         }
                     }
-                    return Ok(());
+                    return Ok(sim);
                 }
 
                 let why = if !agree_ok { "VLM incohérent entre ordres".to_string() } else { format!("VLM peu confiant ({:.2})", r.conf) };
@@ -385,7 +380,7 @@ impl PyDetectionPipeline {
                     detection.label = cands[0].ean.clone();
                     detection.score = sim;
                     println!("VLM incertain ({why}) : embedding conservé {} [sim {sim:.3}]", detection.label);
-                    return Ok(());
+                    return Ok(sim);
                 }
 
                 // 3) fusion VLM x embedding : score(c) = P_vlm(c) * exp(w * (sim(c) - sim_top1) / T)
@@ -404,119 +399,65 @@ impl PyDetectionPipeline {
                 if !(tot > 0.0 && tot.is_finite()) {            // dégénéré : on garde l'embedding
                     detection.label = cands[0].ean.clone();
                     detection.score = sim;
-                    return Ok(());
+                    return Ok(sim);
                 }
                 let (w, p) = fused.iter().max_by(|a, b| a.1.total_cmp(&b.1)).map(|(k, v)| (k.clone(), v / tot)).unwrap();
                 detection.label = w.clone();
                 detection.score = p;
                 println!("VLM fusion : {w} ({p:.2}) [{why} ; sim {sim:.3}, écart {margin:.3}] {}",
                     fused.iter().map(|(k, v)| format!("{k}: {:.2}", v / tot)).collect::<Vec<_>>().join(", "));
+                Ok(sim)
             }
         }
-        Ok(())
     }
 
     /// Classification détection par détection, avec repli OOB (jamais de "Product" en base).
     fn classify_produit_or_oob(&self, detection: &mut Detection) {
-        if let Err(e) = self.classify_produit(detection) {
-            eprintln!("[produit] classification échouée : {e}");
-            detection.label = "OOB".to_string();
-            detection.score = 0.0;
-        }
+        self.classify_raw(detection);
         self.resolver.resolve(detection);
     }
 
-    /// Palette : meilleure similarité du crop avec chaque EAN de la base (index = code EAN de Db).
-    fn embed_best(&self, detection: &Detection) -> anyhow::Result<Vec<f32>> {
-        use crate::models::model_core::ModelPipeline;
-        let m = &detection.mask.mat;
-        if m.empty() {
-            anyhow::bail!("crop vide ({}x{})", m.cols(), m.rows());
+    /// Comme `classify_produit_or_oob` mais sans resolver ; renvoie la similarité embedding (0 en cas d'échec).
+    fn classify_raw(&self, detection: &mut Detection) -> f32 {
+        match self.classify_produit(detection) {
+            Ok(sim) => sim,
+            Err(e) => {
+                eprintln!("[produit] classification échouée : {e}");
+                detection.label = "OOB".to_string();
+                detection.score = 0.0;
+                0.0
+            }
         }
-        let mut id = self.identifier.lock().map_err(|_| anyhow::anyhow!("Mutex Identifier empoisonné"))?;
-        let x = id.preprocess(m)?;
-        id.infer(&x)
     }
 
-    /// Palette = UN SEUL produit : une décision pour toutes les détections `Produit` (voir pallet.rs). Seule la
-    /// détection la plus représentative reçoit le résultat (label, score, taille médiane) ; `keep_single_product`
-    /// supprimera les autres. Renvoie l'indice de cette détection (None : rien décidé, classement un par un).
-    fn resolve_pallet(&self, dets: &mut [Detection], owners: &[usize], bests: &[Vec<f32>]) -> Option<usize> {
-        use crate::models::pallet::{best_crop, decide, fuse, median_size, Fusion, Verdict};
-        let params = &self.config.pallet;
-        let Some(verdict) = decide(bests, params) else {
-            eprintln!("[palette] similarités incohérentes : classement détection par détection");
-            for d in dets.iter_mut().filter(|d| matches!(d.categorie, DetectionClass::Produit)) {
-                self.classify_produit_or_oob(d);
-            }
-            return None;
-        };
-        // détection représentante : celle qui ressemble le plus au meilleur EAN de la palette
-        let rep = owners[best_crop(bests, verdict.top_code())];
-        let n = bests.len();
-
-        let (label, score) = match verdict {
-            Verdict::Accept { code, score } => {
-                let ean = self.identifier.lock().unwrap().ean(code).to_string();
-                println!("[palette] {n} produits -> {ean} (S = {score:.3}, sans VLM)");
-                (ean, score)
-            }
-            Verdict::Reject { score, .. } => {
-                println!("[palette] {n} produits -> OOB (S max = {score:.3}, sans VLM)");
-                (OOB.to_string(), 1.0 - score)
-            }
-            Verdict::Ambiguous { codes, scores, score } => {
-                let d = Decision::default();
-                let eans: Vec<String> = {
-                    let id = self.identifier.lock().unwrap();
-                    codes.iter().map(|&c| id.ean(c).to_string()).collect()
-                };
-                // repli sans VLM exploitable : même idée qu'oob_sim ; un top-1 trop peu similaire n'est PAS accepté
-                let repli = |s: f32| -> (String, f32) {
-                    if d.oob_sim.map_or(true, |o| s >= o) { (eans[0].clone(), s) } else { (OOB.to_string(), 1.0 - s) }
-                };
-                match self.arbitrate_pallet(&dets[rep], &codes) {
-                    Ok(Some(r)) => {
-                        println!("[palette] VLM : {:?} (conf {:.2}, ordres d'accord {}, n_ok {}) [S = {score:.3}]",
-                                 r.ean, r.conf, r.agree, r.n_ok);
-                        let agree_ok = r.agree || !d.require_agree || r.n_ok < 2;
-                        if r.conf >= d.min_conf && agree_ok {
-                            (r.ean.clone().unwrap_or_else(|| OOB.to_string()), r.conf)
-                        } else if d.fuse_w > 0.0 {
-                            let cands: Vec<(String, f32)> = eans.iter().cloned().zip(scores.iter().copied()).collect();
-                            let f = Fusion { w: d.fuse_w, t: d.fuse_t, oob_sim: d.oob_sim, none_prior: d.none_prior };
-                            match fuse(&r.probs, &cands, OOB, &f) {
-                                Some((l, p)) => {
-                                    println!("[palette] VLM incertain : fusion VLM x embeddings -> {l} ({p:.2})");
-                                    (l, p)
-                                }
-                                None => repli(score),
-                            }
-                        } else {
-                            repli(score)
-                        }
-                    }
-                    Ok(None) => repli(score),                              // VLM désactivé
-                    Err(e) => {
-                        eprintln!("[palette] arbitrage VLM impossible : {e:#}");
-                        repli(score)
-                    }
-                }
+    /// Palette = UN SEUL produit : vote sur les détections déjà classées (voir pallet.rs). Seule la détection
+    /// représentante est gardée (label, score, taille médiane) ; `keep_single_product` supprimera les autres.
+    /// Renvoie l'indice de cette détection dans `dets`.
+    fn resolve_pallet(&self, dets: &mut [Detection], items: &[(usize, Item)]) -> usize {
+        use crate::models::pallet::{median_size, vote};
+        let list: Vec<Item> = items.iter().map(|(_, it)| it.clone()).collect();
+        let n = list.len();
+        let (rep, summary) = match vote(&list, OOB) {
+            Some((k, count)) => (
+                items[k].0,
+                format!("{} ({count}/{n} détections, conf {:.2}, sim {:.3})", list[k].label, list[k].conf, list[k].sim),
+            ),
+            None => {
+                // tout OOB : on garde la détection la plus confiante
+                let k = (0..n).max_by(|&a, &b| list[a].conf.total_cmp(&list[b].conf).then(b.cmp(&a))).unwrap_or(0);
+                (items[k].0, format!("OOB (aucun EAN reconnu sur {n} détections)"))
             }
         };
-
         let prod: Vec<usize> = dets.iter().enumerate()
             .filter(|(_, d)| matches!(d.categorie, DetectionClass::Produit)).map(|(i, _)| i).collect();
         let size = median_size(&prod.iter().map(|&i| (dets[i].width_cm, dets[i].height_cm)).collect::<Vec<_>>());
-        println!("[palette] résultat : {label} (score {score:.2}) sur {n} produits");
-        let d = &mut dets[rep];
-        d.label = label;
-        d.score = score;
+        println!("[palette] résultat : {summary}");
+        let d = &mut dets[rep];                                   // label et score sont déjà ceux de sa classification
         if let Some((w, h)) = size {
             d.set_size(w, h);
         }
-        self.resolver.resolve(d);                                          // une seule fois (pas une par détection)
-        Some(rep)
+        self.resolver.resolve(d);                                 // une seule fois (pas une par détection)
+        rep
     }
 
     /// Dimensions réelles (hauteur, largeur) en cm de la palette entière : rectangle qui contient les boîtes YOLO de
@@ -551,19 +492,6 @@ impl PyDetectionPipeline {
             k += 1;
             keep
         });
-    }
-
-    /// Cas ambigu : UN appel VLM, sur la détection représentante, contre les meilleurs EAN de la palette.
-    /// None si le VLM est désactivé (`use_vlm = false`).
-    fn arbitrate_pallet(&self, det: &Detection, codes: &[usize]) -> anyhow::Result<Option<crate::models::vlm::VlmResult>> {
-        if !self.config.pallet.use_vlm || codes.is_empty() {
-            return Ok(None);
-        }
-        let cands = self.identifier.lock().map_err(|_| anyhow::anyhow!("Mutex Identifier empoisonné"))?
-            .cands_for_crop(&det.mask.mat, codes, self.number_photos_candidates_for_vlm)?;
-        let r = self.vlm.lock().map_err(|_| anyhow::anyhow!("Mutex VLM empoisonné"))?
-            .process_product(&det.mask.mat, &cands)?;
-        Ok(Some(r))
     }
 
     fn classify_etiquette(&self, detection: &mut Detection) -> anyhow::Result<()> {
