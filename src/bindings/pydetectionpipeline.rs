@@ -92,7 +92,7 @@ impl PyDetectionPipeline {
         let result: anyhow::Result<_> = thread::scope(|scope| {
             let h_yolo = scope.spawn(|| Processor::new(TiledYOLO26::with_config(TiledConfig {
                 overlap: 0.3,
-                conf: 0.10,
+                conf: 0.30,
                 scales: vec![1.0, 0.5],
                 merge: MergeConfig { class_groups: vec![vec![1, 2, 3, 4]], ..Default::default() },
                 ..Default::default()
