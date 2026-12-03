@@ -69,6 +69,20 @@ fn nearest_object_above(objects: &[(usize, (f32, f32))], label_center: (f32, f32
 
 const REFERENCE_REAL_CM: f32 = 10.0;
 
+/// DEBUG : avec la variable d'environnement DEBUG_CROPS=<dossier>, écrit chaque crop produit envoyé à l'embedder
+/// (crop_0000.png, ...) et logue sa taille et son nombre de canaux. Sans la variable : ne fait rien.
+fn dump_crop(m: &Mat) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let Ok(dir) = std::env::var("DEBUG_CROPS") else { return };
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    let path = format!("{dir}/crop_{n:04}.png");
+    eprintln!("[debug] crop {n} : {}x{}, {} canaux -> {path}", m.cols(), m.rows(), m.channels());
+    if let Err(e) = opencv::imgcodecs::imwrite(&path, m, &opencv::core::Vector::<i32>::new()) {
+        eprintln!("[debug] écriture impossible : {e}");
+    }
+}
+
 //--------------------------------------------------------------------------------------------------
 
 #[pyclass(name = "DetectionPipeline")]
@@ -347,6 +361,7 @@ impl PyDetectionPipeline {
             reject_sim: self.config.reject_sim,
             cand_margin: self.config.cand_margin
         };
+        dump_crop(&detection.mask.mat);
         let route = self.identifier.lock().unwrap().route(&detection.mask.mat, &gate, self.number_photos_candidates_for_vlm)?;
         match route {
             Route::Accept { ean, name: _, sim, .. } => {
@@ -361,6 +376,12 @@ impl PyDetectionPipeline {
             },
             Route::Ask { cands, sims, sim, margin } => {
                 let r = self.vlm.lock().unwrap().process_product(&detection.mask.mat, &cands)?;
+                {   // réponse BRUTE du VLM (avant fusion avec les embeddings), triée
+                    let mut pv: Vec<(&String, &f32)> = r.probs.iter().collect();
+                    pv.sort_by(|a, b| b.1.total_cmp(a.1));
+                    println!("[vlm brut] sim {sim:.3} | {} (conf {:.2}, accord {}) | {}", r.ean.as_deref().unwrap_or("OOB"), r.conf, r.agree,
+                        pv.iter().map(|(k, v)| format!("{k}: {v:.2}")).collect::<Vec<_>>().join(", "));
+                }
                 let d = Decision::default();
                 let agree_ok = r.agree || !d.require_agree || r.n_ok < 2;
 
