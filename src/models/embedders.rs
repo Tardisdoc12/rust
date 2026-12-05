@@ -4,11 +4,12 @@
 // Date: Wednesday 18/11/2026
 //--------------------------------------------------------------------------------------------------
 
-use opencv::{core::{Mat, Size, CV_32F}, imgproc, prelude::*};
+use opencv::{core::{Mat, CV_32F}, imgproc, prelude::*};
 use ort::session::Session;
 use ort::value::Tensor;
 
 use crate::models::model_core::ModelPipeline;
+use crate::functions_::pil_resize;
 use crate::functions_::setup_model_avec_cache::setup_model_avec_cache;
 
 //--------------------------------------------------------------------------------------------------
@@ -80,25 +81,15 @@ impl ModelPipeline for Embedder {
             1 => imgproc::cvt_color(image, &mut rgb, imgproc::COLOR_GRAY2RGB, 0)?,
             n => anyhow::bail!("nombre de canaux non géré: {n}"),
         }
-        // 2) "squash" : 224x224 directement, sans conserver le ratio ni recadrer (comme open_clip SigLIP)
-        //    PIL bicubic est antialiasé à la réduction ; INTER_AREA est le plus proche (mesuré : erreur moyenne
-        //    ~0.2-1/255 contre 1-3.6/255 pour INTER_CUBIC). INTER_CUBIC seulement si on agrandit.
-        let interp = if rgb.cols() >= SIZE && rgb.rows() >= SIZE { imgproc::INTER_AREA } else { imgproc::INTER_CUBIC };
-        let mut small = Mat::default();
-        imgproc::resize(&rgb, &mut small, Size::new(SIZE, SIZE), 0.0, 0.0, interp)?;
-        // 3) (x/255 - 0.5)/0.5 = x/127.5 - 1
-        let mut f = Mat::default();
-        small.convert_to(&mut f, CV_32F, 1.0 / 127.5, -1.0)?;
-        // 4) HWC -> CHW
-        let hwc: Vec<f32> = f
-            .data_typed::<opencv::core::Vec3f>()?   // lit des triplets (CV_32FC3)
-            .iter()
-            .flat_map(|v| v.0)                       // → [c0, c1, c2, c0, c1, c2, ...] (HWC)
-            .collect();// contigu après resize/convert_to
-        let (h, w) = (SIZE as usize, SIZE as usize);
-        let mut chw = vec![0f32; 3 * h * w];
-        for i in 0..h * w { for c in 0..3 { chw[c * h * w + i] = hwc[i * 3 + c]; } }
-        Ok(chw)
+        // 2) "squash" 224x224 sans conserver le ratio ni recadrer (comme open_clip SigLIP), avec le MÊME
+        //    redimensionnement que PIL (bicubique antialiasé) : mesuré, INTER_AREA donnait un cosinus médian de
+        //    0.977 (min 0.867) contre la base, ce resize donne ~0.998.
+        let (w, h) = (rgb.cols() as usize, rgb.rows() as usize);
+        let bytes = rgb.data_bytes()?; // CV_8UC3 contigu après cvt_color
+        anyhow::ensure!(bytes.len() == w * h * 3, "image RGB non contiguë");
+        let small = pil_resize::resize_bicubic_aa_rgb(bytes, w, h, SIZE as usize, SIZE as usize);
+        // 3)+4) (x/255 - 0.5)/0.5 = x/127.5 - 1, puis HWC -> CHW
+        Ok(pil_resize::to_chw_norm(&small, SIZE as usize, SIZE as usize))
     }
 
     fn infer(&mut self, input: &[f32]) -> anyhow::Result<Vec<f32>> {
