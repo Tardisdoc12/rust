@@ -60,9 +60,15 @@ pub struct PairwiseParams {
     pub threshold: f32,
     /// si plusieurs candidats sont « oui » à moins de `margin` du meilleur, les embeddings les départagent
     pub margin: f32,
+    /// similarité embedding minimale du candidat retenu ; en dessous => OOB (0 = désactivé).
+    /// Le VLM répond « oui » à presque tout : la similarité sert de garde-fou.
+    pub min_sim: f32,
+    /// si plusieurs candidats sont « oui » proches ET que leurs similarités embedding sont à moins de
+    /// `tie_gap`, personne ne peut départager => OOB au lieu de choisir au hasard (0 = désactivé).
+    pub tie_gap: f32,
 }
 impl Default for PairwiseParams {
-    fn default() -> Self { Self { enabled: false, threshold: 0.5, margin: 0.15 } }
+    fn default() -> Self { Self { enabled: false, threshold: 0.5, margin: 0.15, min_sim: 0.0, tie_gap: 0.0 } }
 }
 
 // ------------------------------------------------------------------ utilitaires
@@ -139,7 +145,8 @@ pub struct PairVerdict {
 ///  - meilleur P(oui) < threshold             -> OOB (tous « non »)
 ///  - un seul candidat « oui » net             -> lui
 ///  - plusieurs « oui » à moins de `margin`    -> départagés par P(oui) x exp(w (sim - sim_max) / t)
-pub fn decide_pairwise(scores: &[(String, f32)], sims: &[(String, f32)], threshold: f32, margin: f32, w: f32, t: f32) -> PairVerdict {
+pub fn decide_pairwise(scores: &[(String, f32)], sims: &[(String, f32)], threshold: f32, margin: f32, w: f32, t: f32,
+                       min_sim: f32, tie_gap: f32) -> PairVerdict {
     let mut v: Vec<&(String, f32)> = scores.iter().collect();
     v.sort_by(|a, b| b.1.total_cmp(&a.1));
     let Some(best) = v.first() else {
@@ -149,14 +156,27 @@ pub fn decide_pairwise(scores: &[(String, f32)], sims: &[(String, f32)], thresho
         return PairVerdict { ean: None, conf: 1.0 - best.1, why: format!("tous « non » (meilleur P(oui) {:.2} < {threshold:.2})", best.1) };
     }
     let close: Vec<&&(String, f32)> = v.iter().filter(|c| c.1 >= threshold && best.1 - c.1 < margin).collect();
+    let sim_of = |e: &str| sims.iter().find(|s| s.0 == e).map(|s| s.1).unwrap_or(0.0);
     if close.len() == 1 {
+        if sim_of(&best.0) < min_sim {
+            return PairVerdict { ean: None, conf: 1.0 - best.1, why: format!("« oui » mais sim {:.2} < min_sim {min_sim:.2}", sim_of(&best.0)) };
+        }
         return PairVerdict { ean: Some(best.0.clone()), conf: best.1, why: format!("un seul « oui » net (P(oui) {:.2})", best.1) };
     }
-    let sim_of = |e: &str| sims.iter().find(|s| s.0 == e).map(|s| s.1).unwrap_or(0.0);
+    // plusieurs « oui » : si les embeddings ne les séparent pas non plus, c'est ambigu => OOB
+    let mut cs: Vec<f32> = close.iter().map(|c| sim_of(&c.0)).collect();
+    cs.sort_by(|a, b| b.total_cmp(a));
+    if tie_gap > 0.0 && cs[0] - cs[1] < tie_gap {
+        return PairVerdict { ean: None, conf: 1.0 - best.1,
+            why: format!("{} « oui » indiscernables (écart de sim {:.3} < tie_gap {tie_gap:.3}) => OOB", close.len(), cs[0] - cs[1]) };
+    }
     let s_max = close.iter().map(|c| sim_of(&c.0)).fold(f32::NEG_INFINITY, f32::max);
     let fused: Vec<(&String, f32, f32)> = close.iter()
         .map(|c| (&c.0, c.1, c.1 * (w * (sim_of(&c.0) - s_max) / t).exp())).collect();
     let (e, p, _) = fused.iter().max_by(|a, b| a.2.total_cmp(&b.2)).copied().unwrap();
+    if sim_of(e) < min_sim {
+        return PairVerdict { ean: None, conf: 1.0 - p, why: format!("sim {:.2} < min_sim {min_sim:.2} => OOB", sim_of(e)) };
+    }
     PairVerdict { ean: Some(e.clone()), conf: p,
         why: format!("{} candidats « oui » à moins de {margin:.2} : départagés par les embeddings", close.len()) }
 }

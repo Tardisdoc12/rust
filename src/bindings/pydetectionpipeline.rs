@@ -454,7 +454,7 @@ impl PyDetectionPipeline {
         let sims_v: Vec<(String, f32)> = cands.iter().zip(sims).map(|(c, &s)| (c.ean.clone(), s)).collect();
         let cfg = &self.config.pairwise;
         let d = Decision::default();
-        let v = decide_pairwise(&scores, &sims_v, cfg.threshold, cfg.margin, d.fuse_w, d.fuse_t);
+        let v = decide_pairwise(&scores, &sims_v, cfg.threshold, cfg.margin, d.fuse_w, d.fuse_t, cfg.min_sim, cfg.tie_gap);
         detection.label = v.ean.clone().unwrap_or_else(|| OOB.to_string());
         detection.score = v.conf;
         println!("[vlm paire] {} (conf {:.2}) [{} ; sim {sim:.3}] P(oui) : {}", detection.label, v.conf, v.why,
