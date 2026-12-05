@@ -5,6 +5,7 @@
 //--------------------------------------------------------------------------------------------------
 
 use std::collections::HashMap;
+use serde::Deserialize;
 use opencv::{core::{Mat, Size}, imgproc, prelude::*};
 
 pub const LETTERS: &str = "ABCDEFGHI";
@@ -44,6 +45,24 @@ pub struct Prompt<'a> { pub parts: Vec<Part>, pub images: Vec<&'a Mat> }
 pub trait VlmBackend {
     fn first_token_logits(&mut self, prompt: &Prompt) -> anyhow::Result<Vec<f32>>;
     fn letter_ids(&self) -> &HashMap<char, Vec<u32>>;
+    /// Ids de token qui valent « Yes » et « No » (mode paire). Vide = mode paire indisponible pour ce moteur.
+    fn yes_no_ids(&self) -> (&[u32], &[u32]) { (&[], &[]) }
+}
+
+/// Mode « paire » : au lieu d'un seul prompt avec tous les candidats, une question Oui/Non par candidat
+/// (image requête + photos de CE candidat). Réglé par la clé `pairwise` du fichier de config.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct PairwiseParams {
+    /// false = ancien mode (un seul prompt à choix multiple)
+    pub enabled: bool,
+    /// P(oui) minimale du meilleur candidat ; en dessous, tous les candidats sont « non » => OOB
+    pub threshold: f32,
+    /// si plusieurs candidats sont « oui » à moins de `margin` du meilleur, les embeddings les départagent
+    pub margin: f32,
+}
+impl Default for PairwiseParams {
+    fn default() -> Self { Self { enabled: false, threshold: 0.5, margin: 0.15 } }
 }
 
 // ------------------------------------------------------------------ utilitaires
@@ -92,6 +111,56 @@ fn probs_from_logits(logits: &[f32], ids: &HashMap<char, Vec<u32>>, letters: &[c
     Some(p.into_iter().map(|(k, v)| (k, v / mass)).collect())
 }
 
+/// P(oui) = masse(Yes) / (masse(Yes) + masse(No)) à partir des logits du premier token. None si le modèle ne
+/// répond ni Yes ni No (masse sur ces tokens < min_mass de tout le vocabulaire) ou si les logits sont invalides.
+pub fn yes_prob(logits: &[f32], yes: &[u32], no: &[u32], min_mass: f64) -> Option<f32> {
+    if logits.iter().any(|x| x.is_nan() || *x == f32::INFINITY) {
+        eprintln!("[vlm] logits invalides (NaN/inf) : débordement fp16 probable, candidat ignoré");
+        return None;
+    }
+    let m = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
+    let lse = m + logits.iter().map(|&v| (v as f64 - m).exp()).sum::<f64>().ln();
+    let mass = |ids: &[u32]| -> f64 { ids.iter().filter_map(|&i| logits.get(i as usize)).map(|&x| (x as f64 - lse).exp()).sum() };
+    let (y, n) = (mass(yes), mass(no));
+    if y + n < min_mass || y + n <= 0.0 { return None; }
+    Some((y / (y + n)) as f32)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PairVerdict {
+    /// None = « aucun des candidats » (OOB)
+    pub ean: Option<String>,
+    /// probabilité associée à la décision : P(oui) du vainqueur, ou 1 - P(oui) max pour OOB
+    pub conf: f32,
+    pub why: String,
+}
+
+/// Décision à partir des P(oui) de chaque candidat. `sims` = (EAN, similarité embedding) pour départager.
+///  - meilleur P(oui) < threshold             -> OOB (tous « non »)
+///  - un seul candidat « oui » net             -> lui
+///  - plusieurs « oui » à moins de `margin`    -> départagés par P(oui) x exp(w (sim - sim_max) / t)
+pub fn decide_pairwise(scores: &[(String, f32)], sims: &[(String, f32)], threshold: f32, margin: f32, w: f32, t: f32) -> PairVerdict {
+    let mut v: Vec<&(String, f32)> = scores.iter().collect();
+    v.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let Some(best) = v.first() else {
+        return PairVerdict { ean: None, conf: 0.0, why: "aucun candidat évalué".into() };
+    };
+    if best.1 < threshold {
+        return PairVerdict { ean: None, conf: 1.0 - best.1, why: format!("tous « non » (meilleur P(oui) {:.2} < {threshold:.2})", best.1) };
+    }
+    let close: Vec<&&(String, f32)> = v.iter().filter(|c| c.1 >= threshold && best.1 - c.1 < margin).collect();
+    if close.len() == 1 {
+        return PairVerdict { ean: Some(best.0.clone()), conf: best.1, why: format!("un seul « oui » net (P(oui) {:.2})", best.1) };
+    }
+    let sim_of = |e: &str| sims.iter().find(|s| s.0 == e).map(|s| s.1).unwrap_or(0.0);
+    let s_max = close.iter().map(|c| sim_of(&c.0)).fold(f32::NEG_INFINITY, f32::max);
+    let fused: Vec<(&String, f32, f32)> = close.iter()
+        .map(|c| (&c.0, c.1, c.1 * (w * (sim_of(&c.0) - s_max) / t).exp())).collect();
+    let (e, p, _) = fused.iter().max_by(|a, b| a.2.total_cmp(&b.2)).copied().unwrap();
+    PairVerdict { ean: Some(e.clone()), conf: p,
+        why: format!("{} candidats « oui » à moins de {margin:.2} : départagés par les embeddings", close.len()) }
+}
+
 // ------------------------------------------------------------------ la classe
 
 pub struct Vlm {
@@ -130,6 +199,44 @@ matches that exact product; when in doubt, answer {z}. Answer with the single le
             letters[0], letters[letters.len() - 1])));
         let mut all = letters; all.push(z);
         (Prompt { parts, images }, all)
+    }
+
+    /// Prompt Oui/Non pour UN candidat : la requête et les photos de ce candidat seulement.
+    fn build_pair_prompt<'a>(&self, query: &'a Mat, name: Option<&str>, refs: &'a [Mat]) -> Prompt<'a> {
+        let mut parts = vec![Part::Text("Query image (a product photographed on a store shelf, automatically cropped by a detector; \
+it may be cut off, partly hidden or blurred):".into()), Part::Image(0)];
+        let mut images: Vec<&Mat> = vec![query];
+        parts.push(Part::Text(format!("Reference photo(s) of one catalog product{}:",
+            name.map(|n| format!(" ({n})")).unwrap_or_default())));
+        for r in refs { images.push(r); parts.push(Part::Image(images.len() - 1)); }
+        parts.push(Part::Text("Is the query image the same exact product as the reference photo(s)? Near-identical variants from the \
+same range (flavour, size, version) are DIFFERENT products, so compare the text printed on the packaging, the colours of bands, caps \
+and labels, and small graphic details. Ignore lighting, background, reflections and viewing angle. Answer Yes only if the visible \
+packaging clearly matches this exact product; answer No if it is a different product or if the query does not show enough of the \
+packaging to be sure. Answer with a single word: Yes or No.".into()));
+        Prompt { parts, images }
+    }
+
+    /// Mode paire : P(oui) de chaque candidat (même ordre que `cands`, les échecs sont omis). Une question par candidat.
+    pub fn process_pairwise(&mut self, query: &Mat, cands: &[Candidate]) -> anyhow::Result<Vec<(String, f32)>> {
+        anyhow::ensure!(!cands.is_empty(), "au moins 1 candidat attendu");
+        let (yes, no): (Vec<u32>, Vec<u32>) = { let (y, n) = self.backend.yes_no_ids(); (y.to_vec(), n.to_vec()) };
+        anyhow::ensure!(!yes.is_empty() && !no.is_empty(), "ce moteur VLM ne fournit pas les ids Yes/No (mode paire indisponible)");
+        let q = fit_max_side(query, self.max_side)?;
+        let mut out: Vec<(String, f32)> = Vec::new();
+        for c in cands {
+            let refs: Vec<Mat> = c.refs.iter().map(|r| fit_max_side(r, self.max_side)).collect::<anyhow::Result<_>>()?;
+            if refs.is_empty() { eprintln!("[vlm] {} : aucune photo de référence, candidat ignoré", c.ean); continue; }
+            let name = if self.no_names { None } else { c.name.as_deref().filter(|s| !s.is_empty()) };
+            let prompt = self.build_pair_prompt(&q, name, &refs);
+            match self.backend.first_token_logits(&prompt).map(|lg| yes_prob(&lg, &yes, &no, 0.3)) {
+                Ok(Some(p)) => out.push((c.ean.clone(), p)),
+                Ok(None) => eprintln!("[vlm] {} : le modèle ne répond ni Yes ni No, candidat ignoré", c.ean),
+                Err(e) => eprintln!("[err VLM] {e}"),
+            }
+        }
+        anyhow::ensure!(!out.is_empty(), "le VLM n'a pas pu répondre (mode paire)");
+        Ok(out)
     }
 
     /// candidats : du meilleur au moins bon (max 9), chacun avec ses photos de référence.

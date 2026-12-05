@@ -9,6 +9,8 @@ use std::error::Error;
 use std::fs::File;
 use std::io::BufReader;
 
+use crate::models::vlm::PairwiseParams;
+
 //--------------------------------------------------------------------------------------------------
 
 #[derive(Deserialize, Debug, Clone)]
@@ -66,6 +68,10 @@ pub struct Config {
     pub perms: usize,
     #[serde(default = "early_conf_par_defaut")]
     pub early_conf: f32,
+
+    // Mode « paire » du VLM : une question Oui/Non par candidat (voir vlm.rs). Désactivé par défaut.
+    #[serde(default)]
+    pub pairwise: PairwiseParams,
 }
 
 //--------------------------------------------------------------------------------------------------

@@ -19,7 +19,7 @@ use crate::models::{
     tiled_yolo_26::{TiledYOLO26, TiledConfig},
     sam2::Sam2Processor,
     qwen_onnx::QwenOnnx,
-    vlm::{Vlm, OOB},
+    vlm::{Vlm, OOB, decide_pairwise},
     identifier::{Decision, Gate, Identifier, Route},
     florence::Florence,
     yolo26::YOLO26,
@@ -375,6 +375,9 @@ impl PyDetectionPipeline {
                 Ok(sim)
             },
             Route::Ask { cands, sims, sim, margin } => {
+                if self.config.pairwise.enabled {
+                    return self.classify_pairwise(detection, &cands, &sims, sim);
+                }
                 let r = self.vlm.lock().unwrap().process_product(&detection.mask.mat, &cands)?;
                 {   // réponse BRUTE du VLM (avant fusion avec les embeddings), triée
                     let mut pv: Vec<(&String, &f32)> = r.probs.iter().collect();
@@ -438,6 +441,25 @@ impl PyDetectionPipeline {
                 Ok(sim)
             }
         }
+    }
+
+    /// Mode paire : une question Oui/Non par candidat (voir vlm.rs). Meilleur P(oui) sous le seuil => OOB ;
+    /// plusieurs « oui » proches => départagés par les similarités embedding. Renvoie la similarité top-1.
+    fn classify_pairwise(&self, detection: &mut Detection, cands: &[crate::models::vlm::Candidate], sims: &[f32], sim: f32)
+        -> Result<f32, Box<dyn std::error::Error>>
+    {
+        let scores = self.vlm.lock().unwrap().process_pairwise(&detection.mask.mat, cands)?;
+        let mut sorted: Vec<&(String, f32)> = scores.iter().collect();
+        sorted.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let sims_v: Vec<(String, f32)> = cands.iter().zip(sims).map(|(c, &s)| (c.ean.clone(), s)).collect();
+        let cfg = &self.config.pairwise;
+        let d = Decision::default();
+        let v = decide_pairwise(&scores, &sims_v, cfg.threshold, cfg.margin, d.fuse_w, d.fuse_t);
+        detection.label = v.ean.clone().unwrap_or_else(|| OOB.to_string());
+        detection.score = v.conf;
+        println!("[vlm paire] {} (conf {:.2}) [{} ; sim {sim:.3}] P(oui) : {}", detection.label, v.conf, v.why,
+            sorted.iter().map(|(k, p)| format!("{k}: {p:.2}")).collect::<Vec<_>>().join(", "));
+        Ok(sim)
     }
 
     /// Classification détection par détection, avec repli OOB (jamais de "Product" en base).

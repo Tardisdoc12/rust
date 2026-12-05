@@ -182,6 +182,7 @@ pub struct QwenOnnx {
     visual: Session, embed: Session, decoder: Session,
     tok: Tokenizer,
     letter_ids: HashMap<char, Vec<u32>>,
+    yes_ids: Vec<u32>, no_ids: Vec<u32>,           // mode paire : tokens « Yes » / « No »
     pad_id: i64,
     past: Vec<Past>,
     kv_heads: usize, head_dim: usize, time_scale: i64,
@@ -208,6 +209,10 @@ impl QwenOnnx {
             let ids: Vec<u32> = [l.to_string(), format!("Ġ{l}")].iter().filter_map(|t| tok.token_to_id(t)).collect();
             letter_ids.insert(l, ids);
         }
+        let ids_of = |words: &[&str]| -> Vec<u32> { words.iter().filter_map(|w| tok.token_to_id(w)).collect() };
+        let yes_ids = ids_of(&["Yes", "ĠYes", "yes", "Ġyes"]);
+        let no_ids = ids_of(&["No", "ĠNo", "no", "Ġno"]);
+        eprintln!("[vlm] ids de token Yes : {yes_ids:?} / No : {no_ids:?} (mode paire)");
         let pad_id = tok.token_to_id("<|image_pad|>").ok_or_else(|| anyhow::anyhow!("<|image_pad|> absent"))? as i64;
         let visual = setup_model_avec_cache(&visual_path, device)?;
         // embed_tokens = simple table de correspondance (~1,2 Go en fp32) : aussi rapide sur CPU, libère la VRAM
@@ -226,7 +231,7 @@ impl QwenOnnx {
             if vis_in_f16 { "f16" } else { "f32" }, if vis_out_f16 { "f16" } else { "f32" },
             if dec_in_f16 { "f16" } else { "f32" }, if dec_out_f16 { "f16" } else { "f32" });
 
-        Ok(Self { visual, embed, decoder, tok, letter_ids, pad_id, past, kv_heads, head_dim,
+        Ok(Self { visual, embed, decoder, tok, letter_ids, yes_ids, no_ids, pad_id, past, kv_heads, head_dim,
                   time_scale: tokens_per_second, min_pixels: 56 * 56, max_pixels: 28 * 28 * 256,   // 256 tokens max / image
                   feat_cache: HashMap::new(),
                   vis_in_f16, vis_out_f16, dec_in_f16, dec_out_f16 })
@@ -261,6 +266,7 @@ impl QwenOnnx {
 
 impl VlmBackend for QwenOnnx {
     fn letter_ids(&self) -> &HashMap<char, Vec<u32>> { &self.letter_ids }
+    fn yes_no_ids(&self) -> (&[u32], &[u32]) { (&self.yes_ids, &self.no_ids) }
 
     fn first_token_logits(&mut self, prompt: &Prompt) -> anyhow::Result<Vec<f32>> {
         let t_total = Instant::now();
