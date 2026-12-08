@@ -37,7 +37,7 @@ const IMAGE_SIZE: i32 = 1024;
 /// Couleur du letterbox (114 = standard Ultralytics).
 const FILL: f64 = 114.0;
 /// Seuil de confiance (même valeur par défaut que TiledConfig).
-const CONF_THRESHOLD: f32 = 0.30;
+const CONF_THRESHOLD: f32 = 0.25;
 /// Sortie YOLO26 end2end : x1, y1, x2, y2, score, classe.
 const VALUES_PER_ROW: usize = 6;
 /// Une boîte recouverte à plus de 70 % par une boîte plus grande est supprimée.
