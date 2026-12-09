@@ -6,9 +6,11 @@
 // Principe :
 //   1. preprocess  : calcule le plan de tuilage (échelles x tuiles) et garde l'image source.
 //   2. infer       : pour chaque tuile -> crop (+ letterbox des bords) -> tenseur -> session ONNX.
-//                    Les tenseurs sont construits tuile par tuile (jamais N x 3 x 640 x 640 en mémoire).
+//                    Les tenseurs sont construits tuile par tuile (jamais N x 3 x S x S en mémoire).
 //   3. postprocess : boîtes remises dans le repère de l'image complète, flags de couture, nettoyage
 //                    (voir tiled_merge.rs), puis conversion vers BigDetection comme YOLO26.
+//                    La classe "reference" est sortie du nettoyage général (elle est souvent posée
+//                    SUR un produit et serait supprimée comme boîte imbriquée) et dédoublonnée à part.
 //
 // Fichiers associés (même dossier `models/`) :
 //   - tiled_geometry.rs : positions des tuiles, letterbox, conversion tuile -> image (pur, testé)
@@ -34,10 +36,18 @@ use crate::functions_::tiled_merge::MergeConfig;
 
 //--------------------------------------------------------------------------------------------------
 
-/// Taille de tuile = taille d'entrée du modèle ONNX (640 : l'export est à taille fixe).
+/// Taille de tuile = taille d'entrée du modèle ONNX (export à taille fixe : imgsz=1024 dans convert.py).
 const IMAGE_SIZE: i32 = 1024;
 /// Couleur du letterbox (114 = standard Ultralytics, identique à l'entraînement et à yolo_26.rs).
 const FILL: f64 = 114.0;
+
+/// Nom de la classe du marqueur de référence (comparaison insensible à la casse / aux espaces).
+const REFERENCE_CLASS_NAME: &str = "reference";
+/// Dédoublonnage des références : IoU au-delà duquel deux boîtes sont le même marqueur.
+const REF_IOU_THRESHOLD: f32 = 0.5;
+/// Dédoublonnage des références : une boîte contenue à plus de ce ratio dans une boîte gardée
+/// est un fragment (marqueur coupé par une couture de tuile) -> supprimée.
+const REF_CONTAINMENT_THRESHOLD: f32 = 0.8;
 
 #[derive(Debug, Clone)]
 pub struct TiledConfig {
@@ -82,6 +92,7 @@ pub fn crop_mat(image: &Mat, bbox: (i32, i32, i32, i32)) -> anyhow::Result<Mat> 
 pub struct TiledYOLO26 {
     session: Option<Session>,
     classes: Vec<String>,
+    reference_class_id: Option<usize>, // index de la classe "reference" dans le modèle (None si absente)
     cfg: TiledConfig,
     rows_per_tile: usize,               // nombre de lignes de sortie par tuile (300 pour YOLO26 end2end)
     plan: Mutex<Vec<TilePlan>>,         // plan de tuilage de l'image courante
@@ -135,6 +146,49 @@ fn run_session(session: &mut Session, input: Vec<f32>) -> anyhow::Result<Vec<f32
     Ok(output_tensor.1.to_vec())
 }
 
+/// Aire et intersection de deux boîtes (x1, y1, x2, y2).
+fn box_area(b: (f32, f32, f32, f32)) -> f32 {
+    (b.2 - b.0).max(0.0) * (b.3 - b.1).max(0.0)
+}
+
+fn box_inter(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)) -> f32 {
+    let iw = (a.2.min(b.2) - a.0.max(b.0)).max(0.0);
+    let ih = (a.3.min(b.3) - a.1.max(b.1)).max(0.0);
+    iw * ih
+}
+
+/// Dédoublonnage des marqueurs de référence vus par plusieurs tuiles / échelles.
+/// Entrée : boîtes (x1, y1, x2, y2). Sortie : indices des boîtes à garder.
+///
+/// On examine les boîtes de la plus grande à la plus petite (le marqueur entier, souvent vu
+/// à l'échelle 0.5, passe avant ses fragments vus à l'échelle 1.0), et on supprime :
+///   - les doublons (IoU > REF_IOU_THRESHOLD),
+///   - les fragments (boîte contenue à > REF_CONTAINMENT_THRESHOLD dans une boîte gardée).
+fn dedup_reference_boxes(boxes: &[(f32, f32, f32, f32)]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..boxes.len()).filter(|&i| box_area(boxes[i]) > 0.0).collect();
+    order.sort_by(|&a, &b| {
+        box_area(boxes[b])
+            .partial_cmp(&box_area(boxes[a]))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    let mut kept: Vec<usize> = Vec::new();
+    for i in order {
+        let bi = boxes[i];
+        let ai = box_area(bi);
+        let redundant = kept.iter().any(|&k| {
+            let bk = boxes[k];
+            let inter = box_inter(bi, bk);
+            let iou = inter / (ai + box_area(bk) - inter);
+            iou > REF_IOU_THRESHOLD || inter / ai > REF_CONTAINMENT_THRESHOLD
+        });
+        if !redundant {
+            kept.push(i);
+        }
+    }
+    kept
+}
+
 //--------------------------------------------------------------------------------------------------
 
 impl TiledYOLO26 {
@@ -146,6 +200,7 @@ impl TiledYOLO26 {
         TiledYOLO26 {
             session: None,
             classes: Vec::new(),
+            reference_class_id: None,
             cfg,
             rows_per_tile: 0,
             plan: Mutex::new(Vec::new()),
@@ -184,6 +239,16 @@ impl ModelPipeline for TiledYOLO26 {
         };
 
         let classes: Vec<String> = serde_json::from_str(&classes_str)?;
+
+        self.reference_class_id = classes
+            .iter()
+            .position(|c| c.trim().eq_ignore_ascii_case(REFERENCE_CLASS_NAME));
+        if self.reference_class_id.is_none() {
+            eprintln!(
+                "[TiledYOLO26] attention : pas de classe '{}' dans le modèle {} (classes : {:?})",
+                REFERENCE_CLASS_NAME, model_path, classes
+            );
+        }
 
         self.classes = classes;
         self.session = Some(session);
@@ -304,9 +369,29 @@ impl ModelPipeline for TiledYOLO26 {
             );
         }
 
-        // 2. nettoyage : fragments de coutures, boîtes imbriquées, NMS final
-        let cands = self.cfg.merge.clean(cands);
-        
+        // 2. nettoyage
+        //    - les références sont sorties du nettoyage général : posées sur un produit, elles seraient
+        //      supprimées comme boîtes imbriquées / fragments du produit ;
+        //    - elles sont dédoublonnées entre elles uniquement (tuiles qui se recouvrent, échelles).
+        let ref_id = self.reference_class_id;
+        let (refs, others): (Vec<_>, Vec<_>) =
+            cands.into_iter().partition(|c| Some(c.cls) == ref_id);
+
+        let ref_boxes: Vec<(f32, f32, f32, f32)> =
+            refs.iter().map(|c| (c.x1, c.y1, c.x2, c.y2)).collect();
+        let keep = dedup_reference_boxes(&ref_boxes);
+        let mut keep_mask = vec![false; refs.len()];
+        for i in keep {
+            keep_mask[i] = true;
+        }
+
+        let mut cands = self.cfg.merge.clean(others);
+        cands.extend(
+            refs.into_iter()
+                .zip(keep_mask)
+                .filter_map(|(c, k)| if k { Some(c) } else { None }),
+        );
+
         // --- Conversion vers le type métier utilisé dans le reste du pipeline (identique à YOLO26) ---
         let img_shape = (source_image.rows() as usize, source_image.cols() as usize);
 
@@ -321,8 +406,14 @@ impl ModelPipeline for TiledYOLO26 {
                     .unwrap_or_else(|| format!("class_{}", c.cls));
 
                 // Si le label ne correspond à aucune DetectionClass connue, on ignore
-                // silencieusement cette détection plutôt que de faire planter tout le batch.
-                let categorie = DetectionClass::from_str(&class_label).ok()?;
+                // cette détection plutôt que de faire planter tout le batch.
+                let categorie = match DetectionClass::from_str(&class_label) {
+                    Ok(cat) => cat,
+                    Err(e) => {
+                        eprintln!("[TiledYOLO26] détection ignorée : {}", e);
+                        return None;
+                    }
+                };
 
                 let bbox = BBox::new(x1, y1, x2, y2, img_shape);
 
@@ -348,5 +439,32 @@ impl ModelPipeline for TiledYOLO26 {
 
     fn unload(&mut self) {
         self.session = None;
+    }
+}
+
+//--------------------------------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::dedup_reference_boxes;
+
+    #[test]
+    fn garde_le_marqueur_entier_et_supprime_fragments_et_doublons() {
+        let boxes = vec![
+            (100.0, 100.0, 300.0, 300.0), // 0 : marqueur entier (échelle 0.5)
+            (100.0, 100.0, 200.0, 300.0), // 1 : fragment coupé par une couture
+            (102.0, 101.0, 299.0, 302.0), // 2 : doublon (autre tuile)
+            (800.0, 800.0, 900.0, 900.0), // 3 : second marqueur, ailleurs
+        ];
+        let mut kept = dedup_reference_boxes(&boxes);
+        kept.sort();
+        assert!(kept.contains(&3));
+        assert_eq!(kept.len(), 2);
+        assert!(!kept.contains(&1));
+    }
+
+    #[test]
+    fn liste_vide() {
+        assert!(dedup_reference_boxes(&[]).is_empty());
     }
 }
