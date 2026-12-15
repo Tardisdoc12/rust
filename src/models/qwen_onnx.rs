@@ -13,7 +13,7 @@ use tokenizers::Tokenizer;
 
 use half::f16;
 use crate::models::vlm::{Part, Prompt, VlmBackend, LETTERS, NONE_LETTER};
-use crate::models::pil_resize::resize_bicubic_aa_rgb;     // [ADAPTER LE CHEMIN] embedder_pil/pil_resize.rs : bicubique identique à PIL
+use crate::functions_::pil_resize::resize_bicubic_aa_rgb;     // [ADAPTER LE CHEMIN] embedder_pil/pil_resize.rs : bicubique identique à PIL
 use crate::functions_::setup_model_avec_cache::setup_model_avec_cache;
 
 //--------------------------------------------------------------------------------------------------
