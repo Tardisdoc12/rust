@@ -119,8 +119,6 @@ impl PyDetectionPipeline {
                 h_yolo.join().map_err(|_| anyhow::anyhow!("thread yolo a paniqué"))??,
                 h_incep.join().map_err(|_| anyhow::anyhow!("thread inception a paniqué"))??,
                 h_effnet.join().map_err(|_| anyhow::anyhow!("thread efficientnet a paniqué"))??,
-                h_ocr.join().map_err(|_| anyhow::anyhow!("thread yolo_ocr a paniqué"))??,
-                h_digit.join().map_err(|_| anyhow::anyhow!("thread cnn_digit a paniqué"))??,
                 h_florence.join().map_err(|_| anyhow::anyhow!("thread florence a paniqué"))??,
                 h_sam2.join().map_err(|_| anyhow::anyhow!("thread sam2 a paniqué"))??,
             ))
