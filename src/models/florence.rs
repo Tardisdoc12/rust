@@ -7,7 +7,7 @@
 use opencv::{core::{Mat, Rect, Scalar, Size, CV_32F, CV_8UC3}, imgproc, prelude::*};
 use ort::{session::Session, value::Tensor};
 use serde::Deserialize;
-use tokenizers::Tokenizer;
+use tokenizers::{DecodeOptions, Tokenizer};
 use crate::models::model_core::ModelPipeline;
 use crate::functions_::setup_model_avec_cache::setup_model_avec_cache;
 
@@ -49,7 +49,7 @@ impl ModelPipeline for Florence {
     fn setup_model(&mut self, model_path: &str, device: &str) -> anyhow::Result<()> {
         let d = std::path::Path::new(model_path);
         self.g = Some(serde_json::from_slice(&std::fs::read(d.join("gen.json"))?)?);
-        self.tok = Some(Tokenizer::from_file(d.join("tokenizer.json")).map_err(|e| anyhow::anyhow!("{e}"))?);
+        self.tok = Some(tokenizers::from_file(d.join("tokenizer.json")).map_err(|e| anyhow::anyhow!("{e}"))?);
         self.enc = Some(setup_model_avec_cache(&d.join("encoder.onnx").to_string_lossy(), device)?);
         self.dec = Some(setup_model_avec_cache(&d.join("decoder.onnx").to_string_lossy(), device)?);
         Ok(())
@@ -133,7 +133,7 @@ impl ModelPipeline for Florence {
         let tok = self.tok.as_ref().ok_or_else(|| anyhow::anyhow!("modèle non chargé"))?;
         let ids: Vec<u32> = raw.chunks(2).map(|c| c[0] as u32).collect();
         let lps: Vec<f64> = raw.chunks(2).map(|c| c[1] as f64).collect();
-        let text = tok.decode(&ids, true).map_err(|e| anyhow::anyhow!("{e}"))?.trim().to_string();
+        let text = tok.decode(&ids, &DecodeOptions::default()).map_err(|e| anyhow::anyhow!("{e}"))?.trim().to_string();
         eprintln!("[florence] texte brut : {text:?}");
         let conf = if lps.is_empty() { 0.0 } else { (lps.iter().sum::<f64>() / lps.len() as f64).exp() as f32 };
         Ok(PriceRead { price: to_price(&text), text, conf })
