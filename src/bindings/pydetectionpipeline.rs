@@ -23,9 +23,8 @@ use crate::models::{
 };
 use crate::detections::{mask::Mask, detection_class::DetectionClass, detections::Detection};
 use crate::functions_::functions_ocr::{
-    Detection as OcrDetection, BoundingBox, PriceResult, group_to_price_str,
+    BoundingBox,
 };
-use crate::functions_::utils::{safe_float, clean_double_dot, clean_thousand_dot, compute_homography_from_reference};
 use crate::functions_::positionnement::set_all_position;
 use crate::functions_::tiled_merge::MergeConfig;
 use crate::tools_class::label_resolver::LabelResolver;
@@ -348,36 +347,6 @@ impl PyDetectionPipeline {
         let mask = self.predict_mask(detection.bbox.xyxyn())?;
         detection.mask._mat_bin = mask._mat_bin;
         compute_homography_from_reference(&detection.mask, REFERENCE_REAL_CM)
-    }
-
-
-    fn compute_price_on_crop(&self, crop: &Mat) -> String {
-        let price_result: PriceResult = match process_locked(&self.processor_yolo_ocr, crop) {
-            Ok(r) => r,
-            Err(_) => return String::new(),
-        };
-
-        let corrected_group: Vec<OcrDetection> = price_result
-            .detections
-            .into_iter()
-            .map(|mut d| {
-                if is_digit_class(&d.class_label) {
-                    if let Ok(sub_crop) = crop_from_bbox(crop, &d.bbox) {
-                        if let Ok(result_cnn) = process_locked(&self.processor_cnn_digit, &sub_crop) {
-                            if d.score < result_cnn.confidence {
-                                d.class_label = result_cnn.digit.to_string();
-                                d.score = result_cnn.confidence;
-                            }
-                        }
-                    }
-                }
-                d
-            })
-            .collect();
-
-        let price_str = group_to_price_str(corrected_group);
-        let price_str = clean_double_dot(&price_str);
-        clean_thousand_dot(&price_str)
     }
 }
 
