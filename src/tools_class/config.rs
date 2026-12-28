@@ -35,12 +35,19 @@ pub struct Config {
     pub sam2_path_encoder: String,
     pub sam2_path_decoder: String,
 
+    #[serde(default = "inception_born_sup_par_defaut")]
     pub inception_born_sup: f32,
+    #[serde(default = "inception_born_inf_par_defaut")]
     pub inception_born_inf: f32,
+    #[serde(default = "efficientnet_born_sup_par_defaut")]
     pub efficientnet_born_sup: f32,
+    #[serde(default = "efficientnet_born_inf_par_defaut")]
     pub efficientnet_born_inf: f32,
+    #[serde(default = "efficientnet_temperature_par_defaut")]
     pub efficientnet_temperature: f32,
+    #[serde(default = "efficientnet_energy_threshold_par_defaut")]
     pub efficientnet_energy_threshold: f32,
+    #[serde(default = "efficientnet_score_recuperation_par_defaut")]
     pub efficientnet_score_recuperation: f32
 }
 
@@ -63,6 +70,34 @@ pub fn lire_config(chemin: &str) -> Result<Config, Box<dyn Error>> {
 
 fn device_par_defaut() -> String {
     "cuda".to_string()
+}
+
+fn inception_born_sup_par_defaut() -> f32 {
+    0.996
+}
+
+fn inception_born_inf_par_defaut() -> f32 {
+    0.57
+}
+
+fn efficientnet_born_sup_par_defaut() -> f32 {
+    0.23
+}
+
+fn efficientnet_born_inf_par_defaut() -> f32 {
+    0.0
+}
+
+fn efficientnet_temperature_par_defaut() -> f32 {
+    -3.0
+}
+
+fn efficientnet_energy_threshold_par_defaut() -> f32 {
+    -5.0
+}
+
+fn efficientnet_score_recuperation_par_defaut() -> f32 {
+    0.5
 }
 
 //--------------------------------------------------------------------------------------------------
