@@ -90,8 +90,10 @@ impl PyDetectionPipeline {
         inceptionv3_path: &str,
         efficientnetb2_path: &str,
         florence_path: &str,
+        config_path: &str,
         device: &str,
     ) -> PyResult<Self> {
+        let config = lire_config(config_path).map_err(|e| PyRuntimeError::new_err(format!("config {config_path}: {e}")))?;
         let resolver = LabelResolver::load().map_err(to_py_err)?;
         // Chargement des 8 modèles EN PARALLÈLE (fichiers et sessions ONNX
         // indépendants, aucune synchronisation nécessaire entre eux).
