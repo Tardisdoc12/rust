@@ -15,13 +15,11 @@ use tracing_subscriber::EnvFilter;
 use crate::processor::processor::Processor;
 use crate::models::model_core::ModelPipeline;
 use crate::models::{
-    cnn_digit::CNNDigit,
     inceptionv3::InceptionV3,
     efficientnetb2::EfficientNetB2,
     tiled_yolo_26::{TiledYOLO26, TiledConfig},
     sam2::Sam2Processor,
-    yolo_v7::Yolov7PriceTag,
-    yolo_26::YOLO26
+    florence::Florence
 };
 use crate::detections::{mask::Mask, detection_class::DetectionClass, detections::Detection};
 use crate::functions_::functions_ocr::{
@@ -86,11 +84,9 @@ const REFERENCE_REAL_CM: f32 = 10.0;
 #[pyclass(name = "DetectionPipeline")]
 pub struct PyDetectionPipeline {
     processor_yolo: Mutex<Processor<TiledYOLO26>>,
-    processor_yolo_price_tag: Mutex<Processor<YOLO26>>,
     processor_inception: Mutex<Processor<InceptionV3>>,
     processor_efficientnet: Mutex<Processor<EfficientNetB2>>,
-    processor_yolo_ocr: Mutex<Processor<Yolov7PriceTag>>,
-    processor_cnn_digit: Mutex<Processor<CNNDigit>>,
+    processor_florence: Mutex<Processor<Florence>>,
     sam2_processor: Mutex<Sam2Processor>,
     resolver: LabelResolver,
 }
@@ -100,13 +96,11 @@ impl PyDetectionPipeline {
     #[new]
     fn new(
         yolo_26_path: &str,
-        yolo_v7_path: &str,
         sam2_path_encoder: &str,
         sam2_path_decoder: &str,
-        cnn_digit_path: &str,
         inceptionv3_path: &str,
         efficientnetb2_path: &str,
-        yolo_26_price_tag_path: &str,
+        florence_path: &str,
         device: &str,
     ) -> PyResult<Self> {
         let resolver = LabelResolver::load().map_err(to_py_err)?;
@@ -123,11 +117,9 @@ impl PyDetectionPipeline {
                 merge: MergeConfig { class_groups: vec![vec![1, 2, 3, 4]], ..Default::default() },
                 ..Default::default()
             }), yolo_26_path, device));
-            let h_yolo_pt = scope.spawn(|| Processor::new(YOLO26::new(), yolo_26_price_tag_path, device));
             let h_incep = scope.spawn(|| Processor::new(InceptionV3::new(), inceptionv3_path, device));
             let h_effnet = scope.spawn(|| Processor::new(EfficientNetB2::new(), efficientnetb2_path, device));
-            let h_ocr = scope.spawn(|| Processor::new(Yolov7PriceTag::new(), yolo_v7_path, device));
-            let h_digit = scope.spawn(|| Processor::new(CNNDigit::new(), cnn_digit_path, device));
+            let h_florence = scope.spawn(|| Processor::new(Florence::new(), &florence_path, device));
             let h_sam2 = scope.spawn(|| -> anyhow::Result<Sam2Processor> {
                 let mut sam2 = Sam2Processor::new();
                 sam2.setup_model(sam2_path_encoder, sam2_path_decoder, device)?;
@@ -136,32 +128,28 @@ impl PyDetectionPipeline {
 
             Ok((
                 h_yolo.join().map_err(|_| anyhow::anyhow!("thread yolo a paniqué"))??,
-                h_yolo_pt.join().map_err(|_| anyhow::anyhow!("thread yolo_price_tag a paniqué"))??,
                 h_incep.join().map_err(|_| anyhow::anyhow!("thread inception a paniqué"))??,
                 h_effnet.join().map_err(|_| anyhow::anyhow!("thread efficientnet a paniqué"))??,
                 h_ocr.join().map_err(|_| anyhow::anyhow!("thread yolo_ocr a paniqué"))??,
                 h_digit.join().map_err(|_| anyhow::anyhow!("thread cnn_digit a paniqué"))??,
+                h_florence.join().map_err(|_| anyhow::anyhow!("thread florence a paniqué"))??,
                 h_sam2.join().map_err(|_| anyhow::anyhow!("thread sam2 a paniqué"))??,
             ))
         });
 
         let (
             processor_yolo,
-            processor_yolo_price_tag,
             processor_inception,
             processor_efficientnet,
-            processor_yolo_ocr,
-            processor_cnn_digit,
+            processor_florence,
             sam2_processor,
         ) = result.map_err(to_py_err)?;
 
         Ok(Self {
             processor_yolo: Mutex::new(processor_yolo),
-            processor_yolo_price_tag: Mutex::new(processor_yolo_price_tag),
             processor_inception: Mutex::new(processor_inception),
             processor_efficientnet: Mutex::new(processor_efficientnet),
-            processor_yolo_ocr: Mutex::new(processor_yolo_ocr),
-            processor_cnn_digit: Mutex::new(processor_cnn_digit),
+            processor_florence: Mutex::new(processor_florence),
             sam2_processor: Mutex::new(sam2_processor),
             resolver,
         })
@@ -169,11 +157,9 @@ impl PyDetectionPipeline {
 
     fn unload(&self) {
         let _ = self.processor_yolo.lock().map(|mut p| p.unload());
-        let _ = self.processor_yolo_price_tag.lock().map(|mut p| p.unload());
         let _ = self.processor_inception.lock().map(|mut p| p.unload());
         let _ = self.processor_efficientnet.lock().map(|mut p| p.unload());
-        let _ = self.processor_yolo_ocr.lock().map(|mut p| p.unload());
-        let _ = self.processor_cnn_digit.lock().map(|mut p| p.unload());
+        let _ = self.processor_florence.lock().map(|mut p| p.unload());
         let _ = self.sam2_processor.lock().map(|mut p| p.unload());
     }
 
@@ -334,7 +320,7 @@ impl PyDetectionPipeline {
         if m.empty() {
             anyhow::bail!("crop vide ({}x{})", m.cols(), m.rows());
         }
-        let result = process_locked(&self.florence, m)?;
+        let result = process_locked(&self.processor_florence, m)?;
         if result.price.is_none() {
             eprintln!("[florence] aucun prix extrait du crop {}x{}", m.cols(), m.rows());
             // si ton résultat Florence a un champ texte brut, affiche-le ici : c'est le plus parlant
@@ -349,7 +335,7 @@ impl PyDetectionPipeline {
         if m.empty() {
             anyhow::bail!("crop vide ({}x{})", m.cols(), m.rows());
         }
-        let result = process_locked(&self.florence, m)?;
+        let result = process_locked(&self.processor_florence, m)?;
         if result.price.is_none() {
             eprintln!("[florence] aucun prix extrait du crop {}x{}", m.cols(), m.rows());
             // si ton résultat Florence a un champ texte brut, affiche-le ici : c'est le plus parlant
