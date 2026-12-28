@@ -26,9 +26,10 @@ use crate::functions_::functions_ocr::{
     BoundingBox,
 };
 use crate::functions_::positionnement::set_all_position;
-use crate::functions_::tiled_merge::MergeConfig;
+use crate::functions_::{tiled_merge::MergeConfig, utils::compute_homography_from_reference};
 use crate::tools_class::label_resolver::LabelResolver;
 use crate::detections::save_reson::should_save;
+
 
 //--------------------------------------------------------------------------------------------------
 
