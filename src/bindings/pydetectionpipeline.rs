@@ -102,7 +102,7 @@ impl PyDetectionPipeline {
                 scales: vec![1.0, 0.5],
                 merge: MergeConfig { class_groups: vec![vec![1, 2, 3, 4]], ..Default::default() },
                 ..Default::default()
-            }), yolo_26_path, device));
+            }), &config.yolo_26_path, &config.device));
             let h_incep = scope.spawn(|| Processor::new(InceptionV3::new(), &config.inceptionv3_path, &config.device));
             let h_effnet = scope.spawn(|| Processor::new(EfficientNetB2::new(), &config.efficientnetb2_path, &config.device));
             let h_florence = scope.spawn(|| Processor::new(Florence::new(), &config.florence_path, &config.device));
