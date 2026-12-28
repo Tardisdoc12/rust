@@ -21,6 +21,7 @@ use crate::models::{
     sam2::Sam2Processor,
     florence::Florence
 };
+use crate::tools_class::config::{Config, lire_config};
 use crate::detections::{mask::Mask, detection_class::DetectionClass, detections::Detection};
 use crate::functions_::functions_ocr::{
     BoundingBox,
@@ -78,20 +79,14 @@ pub struct PyDetectionPipeline {
     processor_florence: Mutex<Processor<Florence>>,
     sam2_processor: Mutex<Sam2Processor>,
     resolver: LabelResolver,
+    config: Config,
 }
 
 #[pymethods]
 impl PyDetectionPipeline {
     #[new]
     fn new(
-        yolo_26_path: &str,
-        sam2_path_encoder: &str,
-        sam2_path_decoder: &str,
-        inceptionv3_path: &str,
-        efficientnetb2_path: &str,
-        florence_path: &str,
         config_path: &str,
-        device: &str,
     ) -> PyResult<Self> {
         let config = lire_config(config_path).map_err(|e| PyRuntimeError::new_err(format!("config {config_path}: {e}")))?;
         let resolver = LabelResolver::load().map_err(to_py_err)?;
@@ -108,12 +103,12 @@ impl PyDetectionPipeline {
                 merge: MergeConfig { class_groups: vec![vec![1, 2, 3, 4]], ..Default::default() },
                 ..Default::default()
             }), yolo_26_path, device));
-            let h_incep = scope.spawn(|| Processor::new(InceptionV3::new(), inceptionv3_path, device));
-            let h_effnet = scope.spawn(|| Processor::new(EfficientNetB2::new(), efficientnetb2_path, device));
-            let h_florence = scope.spawn(|| Processor::new(Florence::new(), &florence_path, device));
+            let h_incep = scope.spawn(|| Processor::new(InceptionV3::new(), &config.inceptionv3_path, &config.device));
+            let h_effnet = scope.spawn(|| Processor::new(EfficientNetB2::new(), &config.efficientnetb2_path, &config.device));
+            let h_florence = scope.spawn(|| Processor::new(Florence::new(), &config.florence_path, &config.device));
             let h_sam2 = scope.spawn(|| -> anyhow::Result<Sam2Processor> {
                 let mut sam2 = Sam2Processor::new();
-                sam2.setup_model(sam2_path_encoder, sam2_path_decoder, device)?;
+                sam2.setup_model(&config.sam2_path_encoder, &config.sam2_path_decoder, &config.device)?;
                 Ok(sam2)
             });
 
@@ -140,6 +135,7 @@ impl PyDetectionPipeline {
             processor_efficientnet: Mutex::new(processor_efficientnet),
             processor_florence: Mutex::new(processor_florence),
             sam2_processor: Mutex::new(sam2_processor),
+            config: config.clone(),
             resolver,
         })
     }
@@ -275,16 +271,16 @@ impl PyDetectionPipeline {
         let score_efficient = result_efficient.score;
         let energy_efficient = result_efficient.energy;
         
-        if score_inception >= 0.996 && energy_efficient < -3.0 {
+        if score_inception >= self.config.inception_born_sup && energy_efficient < self.config.efficientnet_temperature {
             detection.label = label_inception;
             detection.score = score_inception;
-        } else if score_inception >= 0.57 {
-            detection.label = if score_efficient >= 0.23 && energy_efficient < -3.0 { label_efficient } else { "OOB".to_string() };
+        } else if score_inception >= self.config.inception_born_inf {
+            detection.label = if score_efficient >= self.config.efficientnet_born_inf && energy_efficient < self.config.efficientnet_temperature { label_efficient } else { "OOB".to_string() };
             detection.score = score_efficient;
         } else {
             detection.label = "OOB".to_string();
             detection.score = 0.0;
-            if energy_efficient < -5.0 && score_efficient > 0.5 {
+            if score_efficient < self.config.efficientnet_score_recuperation && energy_efficient > self.config.efficientnet_energy_threshold {
                 detection.label = label_efficient;
                 detection.score = score_efficient;
             }

@@ -39,7 +39,9 @@ pub struct Config {
     pub inception_born_inf: f32,
     pub efficientnet_born_sup: f32,
     pub efficientnet_born_inf: f32,
-    pub efficientnet_temperature: f32
+    pub efficientnet_temperature: f32,
+    pub efficientnet_energy_threshold: f32,
+    pub efficientnet_score_recuperation: f32
 }
 
 //--------------------------------------------------------------------------------------------------
