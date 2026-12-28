@@ -7,7 +7,7 @@
 use serde::Deserialize;
 use std::error::Error;
 use std::fs::File;
-use std::io::BufReader;s
+use std::io::BufReader;
 
 //--------------------------------------------------------------------------------------------------
 
