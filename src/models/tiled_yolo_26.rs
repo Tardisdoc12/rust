@@ -31,7 +31,6 @@ use crate::functions_::setup_model_avec_cache::setup_model_avec_cache;
 use crate::models::model_core::ModelPipeline;
 use crate::functions_::tiled_geometry::{build_plan, rows_to_cands, scaled_size, TilePlan};
 use crate::functions_::tiled_merge::MergeConfig;
-use crate::models::yolo_26::crop_mat; // -> passer `fn crop_mat` en `pub(crate) fn crop_mat` dans yolo_26.rs
 
 //--------------------------------------------------------------------------------------------------
 
