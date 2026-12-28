@@ -65,6 +65,21 @@ impl Default for TiledConfig {
     }
 }
 
+fn crop_mat(image: &Mat, bbox: (i32, i32, i32, i32)) -> anyhow::Result<Mat> {
+    let (x1, y1, x2, y2) = bbox;
+    let largeur = image.cols();
+    let hauteur = image.rows();
+
+    let x1 = x1.max(0);
+    let y1 = y1.max(0);
+    let x2 = x2.min(largeur);
+    let y2 = y2.min(hauteur);
+
+    let rect = Rect::new(x1, y1, (x2 - x1).max(1), (y2 - y1).max(1));
+    let roi = Mat::roi(image, rect)?;
+    Ok(roi.try_clone()?)
+}
+
 pub struct TiledYOLO26 {
     session: Option<Session>,
     classes: Vec<String>,
